@@ -1,4 +1,4 @@
-# EARTH GATE UART Protocol v1
+# EARTH GATE UART Protocol v2 — permit authentication
 
 38400 bps, 8N1, unsigned byte framing. Multi-byte integers are big endian.
 `02 | CMD | LEN | DATA[LEN] | CRC8 | 03` (LEN 0..32).
@@ -25,9 +25,10 @@ After timeout, request STATUS/CONFIG to verify before retrying state-changing co
 | 20 | SET_THRESHOLD | 3 | ID (u8), value (i16); IDLE/WAIT_CLEAR only |
 | 21 | SET_MOTOR_SPEED | 1 | 0..255 PWM request; PC source must be selected to apply |
 | 22 | SET_SPEED_SRC | 1 | 0 potentiometer, 1 PC |
-| 23 | CALIBRATE_LIGHT | 0 | ACK; USB mode only, IDLE/WAIT_CLEAR, light >=50; threshold=floor(light*0.7) |
+| 23 | CALIBRATE_LIGHT | 0 | ACK; USB mode only, IDLE/WAIT_CLEAR, light >=50; USB range = clamp(average ADC ±50, 0..1023) |
+| 24 | SET_PERMIT_RANGE | 5 | mode (u8: 0 USB, 1 external), min (u16), max (u16); IDLE/WAIT_CLEAR only; atomic update |
 
-Threshold IDs: 0=temp min, 1=temp max (tenths C, -400..800); 2=humidity min, 3=humidity max (tenths %, 0..1000); 4=USB light minimum (0..1023); 5=external optical delta minimum (1..1023). Min must be <= max.
+Threshold IDs: 0=temp min, 1=temp max (tenths C, -400..800); 2=humidity min, 3=humidity max (tenths %, 0..1000); 4=USB light minimum (0..1023); 5=external optical delta minimum (1..1023); 6=external optical delta maximum (1..1023); 7=USB light maximum (0..1023). Min must be <= max.
 
 ## UNO -> PC
 
@@ -36,7 +37,7 @@ Threshold IDs: 0=temp min, 1=temp max (tenths C, -400..800); 2=humidity min, 3=h
 - 90 EVT_STATE, length 2: state, reason.
 - A0 SENSOR_DATA (periodic approximately every 500ms) and B0 STATUS (solicited), length 23, identical layout below.
 - B1 SCAN_RESULT, length 6: state(u8), reason(u8), pass(u16), fail(u16).
-- B2 CONFIG, length 15: tempMin(i16), tempMax(i16), humMin(u16), humMax(u16), lightMin(u16), opticalMin(u16), mode(u8), speedSource(u8), pcPwm(u8).
+- B2 CONFIG, length 19: tempMin(i16), tempMax(i16), humMin(u16), humMax(u16), lightMin(u16), opticalMin(u16), mode(u8), speedSource(u8), pcPwm(u8), lightMax(u16), opticalMax(u16).
 
 ### Status offsets (zero based)
 
@@ -50,14 +51,19 @@ Threshold IDs: 0=temp min, 1=temp max (tenths C, -400..800); 2=humidity min, 3=h
 | 8 | u16 | humidity x10; 65535 invalid |
 | 10 | i16 | distance cm x10; -1 invalid/no echo |
 | 12 | u16 | USB light minimum |
-| 14 | i16 | light minus last scan baseline (valid as optical measurement during external scan) |
+| 14 | i16 | permit reading: USB absolute ADC or external LED ON minus OFF baseline; live during scan, final averaged reading retained after scan; check bit7 |
 | 16 | u16 | approved count (saturates at 65535) |
 | 18 | u16 | denied count (saturates at 65535) |
 | 20 | u8 | PWM request, not measured RPM or actual running state |
 | 21 | u8 | reason |
 | 22 | u8 | progress 0..100 |
 
-Flags: bit0 present; bit1 valid DHT; bit2 external armed (software, not voltage detection); bit3 compile-time external enable; bit4 switch pressed; bit5 manual mode; bit6 PC speed source; bit7 reserved.
+Flags: bit0 present; bit1 valid DHT; bit2 external armed (software, not voltage detection); bit3 compile-time external enable; bit4 switch pressed; bit5 manual mode; bit6 PC speed source; bit7 permit reading valid (live during scan or last completed measurement; cleared at scan start, RESET, ARM, emergency stop; live valid during SCANNING).
 State: 0 IDLE, 1 SCANNING, 2 APPROVED, 3 DENIED, 4 WAIT_CLEAR, 5 EMERGENCY_STOP.
-Reason: 0 NONE, 1 TARGET_LOST, 2 DHT_ERROR, 3 TEMPERATURE, 4 HUMIDITY, 5 LIGHT_BLOCKED, 6 STOPPED.
+Reason: 0 NONE, 1 TARGET_LOST, 2 DHT_ERROR, 3 TEMPERATURE, 4 HUMIDITY, 5 INVALID_PERMIT, 6 STOPPED.
 Counts and settings are RAM-only and reset on board reset. Emergency stop is software-only, not a safety-rated stop. External hardware must remain disconnected in USB-only tests; do not enable without verified external power. DHT/NeoPixel interrupt masking may occasionally lose bytes; CRC/timeout detects malformed packets but cannot guarantee delivery.
+
+## Optical permit rules (v2)
+USB simulation uses absolute ADC, default inclusive 350..850. External ARM mode uses ON minus OFF baseline, default inclusive 100..200; both are provisional, not calibrated. Eight rapid ADC samples are averaged before the relay turns on and at final evaluation, while periodic live values use the normal sensor sample. Final value is retained through IDLE until a new scan, RESET, ARM or emergency stop. Keep the permit in the slot before starting and throughout scanning; block ambient and ring illumination. A valid ADC range is not proof of unique identity or real security.
+
+Pair the v2 GUI and console with v2 firmware; the v1 CONFIG length (15) and status offset 14 semantics differ. Settings remain volatile.

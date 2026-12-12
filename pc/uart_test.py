@@ -6,14 +6,14 @@ import time
 
 STX, ETX, MAX_DATA = 2, 3, 32
 STATES = ['IDLE', 'SCANNING', 'APPROVED', 'DENIED', 'WAIT_CLEAR', 'EMERGENCY_STOP']
-REASONS = ['NONE', 'TARGET_LOST', 'DHT_ERROR', 'TEMPERATURE', 'HUMIDITY', 'LIGHT_BLOCKED', 'STOPPED']
+REASONS = ['NONE', 'TARGET_LOST', 'DHT_ERROR', 'TEMPERATURE', 'HUMIDITY', 'INVALID_PERMIT', 'STOPPED']
 ERRORS = {1:'BAD_CMD', 2:'BAD_LEN', 3:'BAD_VALUE', 4:'INVALID_STATE', 5:'EXTERNAL_DISABLED',
           6:'SWITCH_PRESSED', 7:'TOO_DARK', 8:'NO_TARGET', 9:'SENSOR_NOT_READY'}
 COMMANDS = {'ping':1, 'status':2, 'config':3, 'start':0x10, 'stop':0x11, 'reset':0x12,
             'arm':0x14, 'disarm':0x15, 'cal':0x23}
-THRESHOLDS = {'tmin':0, 'tmax':1, 'hmin':2, 'hmax':3, 'light':4, 'delta':5}
+THRESHOLDS = {'tmin':0, 'tmax':1, 'hmin':2, 'hmax':3, 'light':4, 'delta':5, 'dmax':6, 'lmax':7}
 STATUS_FORMAT = '>BBHHhHhHhHHBBB'
-CONFIG_FORMAT = '>hhHHHHBBB'
+CONFIG_FORMAT = '>hhHHHHBBBHH'
 
 
 def crc8(data):
@@ -72,14 +72,14 @@ def decode_status(data):
                 armed=bool(flags&4), external_enabled=bool(flags&8), switch_pressed=bool(flags&16),
                 manual=bool(flags&32), pc_speed=bool(flags&64), pot=pot, light=light,
                 temperature=None if t==-32768 else t/10, humidity=None if h==65535 else h/10,
-                distance=None if dist==-1 else dist/10, light_min=light_min, delta=delta,
+                distance=None if dist==-1 else dist/10, light_min=light_min, delta=delta, permit_valid=bool(flags&128),
                 passed=passed, failed=failed, pwm=pwm, reason=name(REASONS,reason),progress=progress)
 
 
 def decode_config(data):
-    tmin,tmax,hmin,hmax,light,delta,mode,source,pwm=struct.unpack(CONFIG_FORMAT,data)
+    tmin,tmax,hmin,hmax,light,delta,mode,source,pwm,lmax,dmax=struct.unpack(CONFIG_FORMAT,data)
     return dict(tmin=tmin/10,tmax=tmax/10,hmin=hmin/10,hmax=hmax/10,
-                light=light,delta=delta,manual=bool(mode),pc_speed=bool(source),pc_pwm=pwm)
+                light=light,delta=delta,lmax=lmax,dmax=dmax,manual=bool(mode),pc_speed=bool(source),pc_pwm=pwm)
 
 
 def describe(cmd,data):
@@ -95,7 +95,7 @@ def describe(cmd,data):
     if cmd in (0xA0,0xB0) and len(data)==struct.calcsize(STATUS_FORMAT):
         s=decode_status(data)
         return ('STATUS={state} | POT={pot} LDR={light} TEMP={temperature} HUM={humidity} '
-                'DIST={distance} | LIGHT_MIN={light_min} DELTA={delta} | PWM={pwm} '
+                'DIST={distance} | LIGHT_MIN={light_min} PERMIT_ADC={delta} VALID={permit_valid} | PWM={pwm} '
                 'PASS={passed} FAIL={failed} | EXT={armed} MANUAL={manual} PC_SPEED={pc_speed} '
                 'PROGRESS={progress}% REASON={reason}').format(**s)
     if cmd==0xB2 and len(data)==struct.calcsize(CONFIG_FORMAT):
@@ -106,7 +106,7 @@ def describe(cmd,data):
 def self_test():
     assert crc8(b'123456789')==0xF4
     assert struct.calcsize(STATUS_FORMAT)==23
-    assert struct.calcsize(CONFIG_FORMAT)==15
+    assert struct.calcsize(CONFIG_FORMAT)==19
     f=frame(0x20,b'\x02\x03\x01')
     p=Parser()
     assert p.feed(f[:4])==[]
@@ -117,8 +117,11 @@ def self_test():
     p.feed(b'\x02\x10'); p.last-=.2
     assert p.feed(frame(1))==[(1,b'')]
     s=decode_status(struct.pack(STATUS_FORMAT,3,0,512,100,-32768,65535,-1,350,-50,2,1,128,5,100))
-    assert s['state']=='DENIED' and s['temperature'] is None and s['delta']==-50 and s['reason']=='LIGHT_BLOCKED'
-    print('PASS: CRC, fragmented frames, corrupt frames, resync, timeout, status layout')
+    assert s['state']=='DENIED' and s['temperature'] is None and s['delta']==-50 and s['reason']=='INVALID_PERMIT'
+    c=decode_config(struct.pack(CONFIG_FORMAT,100,400,150,900,350,100,0,0,128,850,200))
+    assert c['lmax']==850 and c['dmax']==200 and c['delta']==100
+    assert frame(0x24,struct.pack('>BHH',1,100,200))[2]==5
+    print('PASS: CRC, fragmented frames, corrupt frames, resync, timeout, status/config v2 layout')
 
 
 HELP='''Commands:
@@ -126,7 +129,8 @@ HELP='''Commands:
   mode auto | mode manual
   source pot | source pc
   pwm 0..255
-  threshold tmin|tmax|hmin|hmax|light|delta VALUE
+  threshold tmin|tmax|hmin|hmax|light|delta|dmax|lmax VALUE
+  range usb|optical MIN MAX  (set both limits atomically)
   live       print sensor data for 5 seconds, then return to prompt
   badlen     valid CRC, incorrect PING length (expect NACK BAD_LEN)
   badvalue   mode=2 (expect NACK BAD_VALUE)
@@ -191,6 +195,8 @@ def run(port):
                     key=words[1]; idx=THRESHOLDS[key]
                     value=round(float(words[2])*(10 if idx<4 else 1))
                     packet=frame(0x20,struct.pack('>Bh',idx,value))
+                elif cmd=='range' and len(words)==4 and words[1] in ('usb','optical'):
+                    packet=frame(0x24,struct.pack('>BHH',int(words[1]=='optical'),int(words[2]),int(words[3])))
                 elif cmd=='badlen': packet=frame(1,b'\x00')
                 elif cmd=='badvalue': packet=frame(0x13,b'\x02')
                 elif cmd=='unknown': packet=frame(0x7F)

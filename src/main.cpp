@@ -9,14 +9,18 @@ static unsigned long stateStarted=0, lastStatus=0;
 static volatile bool stopRequested=false;
 static uint8_t alarmStep=255;
 static uint16_t approvedCount=0, deniedCount=0;
-static int lightMin=DEFAULT_LIGHT_MIN, opticalMin=OPTICAL_DELTA_MIN, opticalBaseline=0;
+// Provisional limits; calibrate with the finished optical slot.
+static int lightMin=DEFAULT_LIGHT_MIN, lightMax=850;
+static int opticalMin=100, opticalMax=200, opticalBaseline=0;
+static int permitSample=0;
+static bool permitSampleValid=false;
 static int16_t tempMin=int16_t(TEMP_MIN*10), tempMax=int16_t(TEMP_MAX*10);
 static uint16_t humMin=uint16_t(HUM_MIN*10), humMax=uint16_t(HUM_MAX*10);
 static bool manualMode=false, pcSpeed=false;
 static uint8_t pcPwm=128;
 
 enum Reason : uint8_t { NONE=0, TARGET_LOST=1, DHT_ERROR=2, TEMPERATURE=3,
-                        HUMIDITY=4, LIGHT_BLOCKED=5, STOPPED=6 };
+                        HUMIDITY=4, INVALID_PERMIT=5, STOPPED=6 };
 static Reason reason=NONE;
 
 void onEmergencyStop() { stopRequested=true; }
@@ -35,10 +39,24 @@ static void stateEvent() {
     const uint8_t d[]={uint8_t(state),uint8_t(reason)};
     Proto::send(Proto::EVT_STATE,d,sizeof(d));
 }
+static int readLightAverage() {
+    uint16_t sum=0;
+    for(uint8_t i=0;i<8;++i) sum+=analogRead(PIN_LDR);
+    return (sum+4)/8;
+}
+static int currentPermitReading() {
+    int light=readLightAverage();
+    return externalArmed() ? light-opticalBaseline : light;
+}
 static void changeState(State next) {
     state=next; stateStarted=millis(); alarmStep=255;
     noTone(PIN_BUZZER);
-    if(next==State::SCANNING) opticalBaseline=getSensors().light;
+    if(next==State::SCANNING) {
+        opticalBaseline=readLightAverage(); // before relay and ring are activated
+        permitSampleValid=false;
+    } else if(next==State::EMERGENCY_STOP) {
+        permitSampleValid=false;
+    }
     switch(state) {
         case State::IDLE: setLED(false,false,false); break;
         case State::SCANNING: setLED(false,true,false); tone(PIN_BUZZER,1200,150); break;
@@ -80,12 +98,15 @@ static bool dhtValid() {
 }
 static Reason evaluate() {
     const auto& s=getSensors();
+    permitSample=currentPermitReading();
+    permitSampleValid=true;
     if(!s.present || s.distance<0 || s.distance>=CLEAR_DISTANCE) return TARGET_LOST;
     if(!dhtValid()) return DHT_ERROR;
     if(s.temperature*10<tempMin || s.temperature*10>tempMax) return TEMPERATURE;
     if(s.humidity*10<humMin || s.humidity*10>humMax) return HUMIDITY;
-    if(externalArmed() ? s.light-opticalBaseline<opticalMin : s.light<lightMin)
-        return LIGHT_BLOCKED;
+    int lo=externalArmed()?opticalMin:lightMin;
+    int hi=externalArmed()?opticalMax:lightMax;
+    if(permitSample<lo || permitSample>hi) return INVALID_PERMIT;
     return NONE;
 }
 static void resultEvent() {
@@ -106,6 +127,7 @@ static void updateFSM() {
         case State::SCANNING:
             if(elapsed>=SCAN_DURATION) {
                 reason=evaluate();
+                if(stopRequested || digitalRead(PIN_SW)==LOW) { stopSystem(); break; }
                 if(reason==NONE) {
                     if(approvedCount!=65535U) ++approvedCount;
                     changeState(State::APPROVED);
@@ -138,24 +160,27 @@ static void sendStatus(uint8_t cmd) {
     d[0]=uint8_t(state);
     d[1]=(s.present?1:0) | (dhtValid()?2:0) | (externalArmed()?4:0) |
          (ENABLE_EXTERNAL_ACTUATORS?8:0) | (digitalRead(PIN_SW)==LOW?16:0) |
-         (manualMode?32:0) | (pcSpeed?64:0);
+         (manualMode?32:0) | (pcSpeed?64:0) |
+         ((state==State::SCANNING || permitSampleValid)?128:0);
     Proto::put16(d+2,uint16_t(s.pot)); Proto::put16(d+4,uint16_t(s.light));
     int16_t t=dhtValid()?int16_t(roundf(s.temperature*10)) : INT16_MIN;
     uint16_t h=dhtValid()?uint16_t(roundf(s.humidity*10)) : UINT16_MAX;
     int16_t dist=s.distance<0 ? -1 : int16_t(roundf(s.distance*10));
     Proto::put16(d+6,uint16_t(t)); Proto::put16(d+8,h);
     Proto::put16(d+10,uint16_t(dist)); Proto::put16(d+12,uint16_t(lightMin));
-    Proto::put16(d+14,uint16_t(int16_t(s.light-opticalBaseline)));
+    int reading=state==State::SCANNING ? (externalArmed()?s.light-opticalBaseline:s.light) : (permitSampleValid?permitSample:0);
+    Proto::put16(d+14,uint16_t(int16_t(reading)));
     Proto::put16(d+16,approvedCount); Proto::put16(d+18,deniedCount);
     d[20]=requestedPwm(); d[21]=uint8_t(reason); d[22]=progress();
     Proto::send(cmd,d,sizeof(d));
 }
 static void sendConfig() {
-    uint8_t d[15];
+    uint8_t d[19];
     Proto::put16(d,uint16_t(tempMin)); Proto::put16(d+2,uint16_t(tempMax));
     Proto::put16(d+4,humMin); Proto::put16(d+6,humMax);
     Proto::put16(d+8,uint16_t(lightMin)); Proto::put16(d+10,uint16_t(opticalMin));
     d[12]=manualMode; d[13]=pcSpeed; d[14]=pcPwm;
+    Proto::put16(d+15,uint16_t(lightMax)); Proto::put16(d+17,uint16_t(opticalMax));
     Proto::send(Proto::CONFIG,d,sizeof(d));
 }
 static bool setThreshold(uint8_t id, int16_t v) {
@@ -164,8 +189,10 @@ static bool setThreshold(uint8_t id, int16_t v) {
         case 1: if(v > 800 || v<tempMin) return false; tempMax=v; break;
         case 2: if(v < 0 || v>int16_t(humMax)) return false; humMin=v; break;
         case 3: if(v > 1000 || v<int16_t(humMin)) return false; humMax=v; break;
-        case 4: if(v < 0 || v>1023) return false; lightMin=v; break;
-        case 5: if(v < 1 || v>1023) return false; opticalMin=v; break;
+        case 4: if(v < 0 || v>lightMax) return false; lightMin=v; break;
+        case 5: if(v < 1 || v>opticalMax) return false; opticalMin=v; break;
+        case 6: if(v < opticalMin || v>1023) return false; opticalMax=v; break;
+        case 7: if(v < lightMin || v>1023) return false; lightMax=v; break;
         default: return false;
     }
     return true;
@@ -178,6 +205,7 @@ static void onCommand(uint8_t cmd,const uint8_t* d,uint8_t len) {
         case EMERGENCY_STOP: case RESET: case ARM: case DISARM: case CALIBRATE_LIGHT: break;
         case SET_MODE: case SET_MOTOR_SPEED: case SET_SPEED_SRC: expected=1; break;
         case SET_THRESHOLD: expected=3; break;
+        case SET_PERMIT_RANGE: expected=5; break;
         default: nack(cmd,BAD_CMD); return;
     }
     if(len!=expected) { nack(cmd,BAD_LEN); return; }
@@ -199,7 +227,7 @@ static void onCommand(uint8_t cmd,const uint8_t* d,uint8_t len) {
             if(released) stopRequested=false;
             interrupts();
             if(!released) { nack(cmd,SWITCH_PRESSED); break; }
-            reason=NONE; ack(cmd); changeState(State::WAIT_CLEAR); break;
+            reason=NONE; permitSampleValid=false; ack(cmd); changeState(State::WAIT_CLEAR); break;
         }
         case SET_MODE:
             if(d[0]>1) { nack(cmd,BAD_VALUE); break; }
@@ -209,7 +237,7 @@ static void onCommand(uint8_t cmd,const uint8_t* d,uint8_t len) {
             if(!ENABLE_EXTERNAL_ACTUATORS) { nack(cmd,EXTERNAL_DISABLED); break; }
             if(state!=State::IDLE || getSensors().present || stopRequested || digitalRead(PIN_SW)==LOW) { nack(cmd,INVALID_STATE); break; }
             if(!armActuators()) { nack(cmd,EXTERNAL_DISABLED); break; }
-            setActuatorState(state); ack(cmd); break;
+            permitSampleValid=false; setActuatorState(state); ack(cmd); break;
         case DISARM:
             if(externalArmed()) { stopRequested=true; stopSystem(); disarmActuators(); }
             ack(cmd); break;
@@ -217,6 +245,14 @@ static void onCommand(uint8_t cmd,const uint8_t* d,uint8_t len) {
             if(!configurable()) { nack(cmd,INVALID_STATE); break; }
             if(!setThreshold(d[0],int16_t(get16(d+1)))) { nack(cmd,BAD_VALUE); break; }
             ack(cmd); break;
+        case SET_PERMIT_RANGE: {
+            if(!configurable()) { nack(cmd,INVALID_STATE); break; }
+            uint16_t lo=get16(d+1),hi=get16(d+3);
+            if(d[0]>1 || lo>hi || hi>1023 || (d[0]==1 && lo==0)) { nack(cmd,BAD_VALUE); break; }
+            if(d[0]==0) { lightMin=lo; lightMax=hi; }
+            else { opticalMin=lo; opticalMax=hi; }
+            ack(cmd); break;
+        }
         case SET_MOTOR_SPEED: pcPwm=d[0]; ack(cmd); break;
         case SET_SPEED_SRC:
             if(d[0]>1) { nack(cmd,BAD_VALUE); break; }
@@ -224,7 +260,12 @@ static void onCommand(uint8_t cmd,const uint8_t* d,uint8_t len) {
         case CALIBRATE_LIGHT:
             if(!configurable() || externalArmed()) { nack(cmd,INVALID_STATE); break; }
             if(getSensors().light<50) { nack(cmd,TOO_DARK); break; }
-            lightMin=getSensors().light*7L/10; ack(cmd); break;
+            {
+                int center=readLightAverage();
+                lightMin=max(0,center-50);
+                lightMax=min(1023,center+50);
+                ack(cmd); break;
+            }
     }
 }
 void setup() {

@@ -17,11 +17,12 @@ COLORS=dict(IDLE=CYAN, SCANNING=YELLOW, APPROVED=GREEN, DENIED=RED,
 STATE_KR=dict(IDLE='검사 대기', SCANNING='생명체 검사 중', APPROVED='입국 승인',
               DENIED='입국 거부', WAIT_CLEAR='검사 대상 이탈 대기', EMERGENCY_STOP='비상정지')
 REASON_KR=dict(NONE='이상 없음', TARGET_LOST='검사 대상 이탈', DHT_ERROR='온습도 센서 오류',
-               TEMPERATURE='온도 기준 초과', HUMIDITY='습도 기준 초과', LIGHT_BLOCKED='광학 검사 실패', STOPPED='비상정지')
+               TEMPERATURE='온도 기준 초과', HUMIDITY='습도 기준 초과', INVALID_PERMIT='입국허가증 인증 실패', STOPPED='비상정지')
 THRESHOLDS=[('tmin','최소 온도 (°C)',-40,80),('tmax','최대 온도 (°C)',-40,80),
             ('hmin','최소 습도 (%)',0,100),('hmax','최대 습도 (%)',0,100),
-            ('light','USB 최소 조도 (ADC)',0,1023),('delta','광학 최소 변화량 (ADC)',1,1023)]
-COMMAND_NAMES={1:'PING',2:'GET_STATUS',3:'GET_CONFIG',16:'START_SCAN',17:'EMERGENCY_STOP',18:'RESET',19:'SET_MODE',20:'ARM',21:'DISARM',32:'SET_THRESHOLD',33:'SET_MOTOR_SPEED',34:'SET_SPEED_SRC',35:'CALIBRATE_LIGHT'}
+            ('light','USB 최소 조도 (ADC)',0,1023),('delta','허가증 최소 변화량 (ADC)',1,1023),
+            ('dmax','허가증 최대 변화량 (ADC)',1,1023),('lmax','USB 최대 조도 (ADC)',0,1023)]
+COMMAND_NAMES={1:'PING',2:'GET_STATUS',3:'GET_CONFIG',16:'START_SCAN',17:'EMERGENCY_STOP',18:'RESET',19:'SET_MODE',20:'ARM',21:'DISARM',32:'SET_THRESHOLD',33:'SET_MOTOR_SPEED',34:'SET_SPEED_SRC',35:'CALIBRATE_LIGHT',36:'SET_PERMIT_RANGE'}
 CSV_FIELDS=['time','port','result','reason','board_pass','board_fail']
 
 class App:
@@ -33,6 +34,7 @@ class App:
         self.records=[]; self.buttons=[]; self.arm_button=None; self.angle=0; self.closing=False
         self.port=tk.StringVar(); self.link=tk.StringVar(value='DISCONNECTED'); self.feedback=tk.StringVar(value='COM 포트를 선택해 연결하세요.')
         self.include_telemetry=tk.BooleanVar(value=False); self.threshold_choice=tk.StringVar(value=THRESHOLDS[0][1]); self.threshold_value=tk.StringVar()
+        self.range_mode=tk.StringVar(value='외부 광학 인증'); self.range_lo=tk.StringVar(value='100'); self.range_hi=tk.StringVar(value='200')
         self.pwm_value=tk.IntVar(value=128); self.pwm_label=tk.StringVar(value='128 / 255 · 50.2%')
         self.style(); self.build(); self.refresh_ports(); self.update_buttons()
         root.protocol('WM_DELETE_WINDOW', self.close); root.after(30,self.poll); root.after(75,self.animate)
@@ -119,12 +121,12 @@ class App:
         a=self.section(p,'04 / INSPECTION THRESHOLDS'); a.grid(row=0,column=0,sticky='nsew',padx=(0,8),pady=12)
         self.config_labels={}
         for key,title,lo,hi in THRESHOLDS:
-            r=tk.Frame(a,bg=PANEL); r.pack(fill='x',pady=4); self.label(r,title,11,MUTED,False,PANEL).pack(side='left'); v=self.label(r,'—',13,TEXT,True,PANEL); v.pack(side='right'); self.config_labels[key]=v
+            r=tk.Frame(a,bg=PANEL); r.pack(fill='x',pady=1); self.label(r,title,10,MUTED,False,PANEL).pack(side='left'); v=self.label(r,'—',13,TEXT,True,PANEL); v.pack(side='right'); self.config_labels[key]=v
         self.button(a,'현재 설정 읽기',lambda:self.send(3),fill='x',pady=(12,6))
         ttk.Combobox(a,textvariable=self.threshold_choice,values=[x[1] for x in THRESHOLDS],state='readonly').pack(fill='x',pady=4)
         ttk.Entry(a,textvariable=self.threshold_value).pack(fill='x',pady=4)
         self.button(a,'선택 기준값 적용',self.apply_threshold,fill='x',pady=4)
-        self.button(a,'USB 조도 자동 보정 (CAL)',lambda:self.send(35),fill='x',pady=4)
+        self.button(a,'USB 현재 조도 ±50 보정 (CAL)',lambda:self.send(35),fill='x',pady=4)
         self.label(a,'기준값은 대기 상태에서 변경하세요.\n설정값은 UNO 리셋 시 기본값으로 복귀합니다.',10,MUTED,False,PANEL,justify='left').pack(anchor='w',pady=9)
         b=self.section(p,'05 / MOTOR SPEED CONTROL'); b.grid(row=0,column=1,sticky='nsew',padx=(8,0),pady=12)
         self.source_label=self.label(b,'현재 속도 소스: —',13,TEXT,True,PANEL); self.source_label.pack(anchor='w',pady=6)
@@ -133,7 +135,16 @@ class App:
         self.label(b,color=CYAN,bold=True,bg=PANEL,textvariable=self.pwm_label,size=18).pack(pady=(24,8))
         tk.Scale(b,from_=0,to=255,orient='horizontal',variable=self.pwm_value,command=self.pwm_changed,bg=PANEL,fg=TEXT,troughcolor=LINE,highlightthickness=0,showvalue=False).pack(fill='x')
         self.button(b,'PWM 적용',lambda:self.send(33,bytes([self.pwm_value.get()])),fill='x',pady=10)
-        self.label(b,'PC 제어 모드에서만 PWM 설정이 적용됩니다.\nPWM은 실제 회전수(RPM)가 아닙니다.\n모터는 검사 중에만 구동합니다.',10,MUTED,False,PANEL,justify='left').pack(anchor='w',pady=8)
+        self.label(b,'PC 제어 모드에서만 PWM 적용 · 실제 RPM 아님',9,MUTED,False,PANEL).pack(anchor='w',pady=4)
+        self.label(b,'06 / PERMIT RANGE',10,CYAN,True,PANEL).pack(anchor='w',pady=(10,4))
+        ttk.Combobox(b,textvariable=self.range_mode,values=['외부 광학 인증','USB 모의 검사'],state='readonly').pack(fill='x',pady=2)
+        r=tk.Frame(b,bg=PANEL); r.pack(fill='x',pady=3)
+        self.label(r,'MIN',10,MUTED,False,PANEL).pack(side='left')
+        ttk.Entry(r,textvariable=self.range_lo,width=8).pack(side='left',padx=5)
+        self.label(r,'MAX',10,MUTED,False,PANEL).pack(side='left')
+        ttk.Entry(r,textvariable=self.range_hi,width=8).pack(side='left',padx=5)
+        self.button(b,'허가증 범위 동시 적용',self.apply_range,fill='x',pady=4)
+        self.label(b,'외부: LED ON/OFF 차이 · USB: 절대 조도\n실물 측정 후 범위를 보정하세요.',9,MUTED,False,PANEL,justify='left').pack(anchor='w',pady=4)
 
     def build_records(self,p):
         row=tk.Frame(p,bg=BG); row.pack(fill='x',pady=10)
@@ -223,13 +234,21 @@ class App:
             if not math.isfinite(v) or not lo<=v<=hi or abs(v*scale-round(v*scale))>1e-6: raise ValueError()
             self.send(32,struct.pack('>Bh',idx,round(v*scale)))
         except ValueError: self.feedback.set(f'허용 범위 {lo}~{hi}, '+('소수 첫째 자리까지' if idx<4 else '정수만 입력'))
+    def apply_range(self):
+        try:
+            lo=int(self.range_lo.get()); hi=int(self.range_hi.get()); mode=int(self.range_mode.get()=='외부 광학 인증')
+            if not (mode<=lo<=hi<=1023): raise ValueError()
+            self.send(36,struct.pack('>BHH',mode,lo,hi))
+        except ValueError: self.feedback.set('범위 오류: MIN ≤ MAX, 외부 1~1023 / USB 0~1023')
     def poll(self):
         if self.closing: return
         now=time.monotonic()
         if self.ser:
             try:
                 data=self.ser.read(min(self.ser.in_waiting,4096)) if self.ser.in_waiting else b''
-                for cmd,payload in self.parser.feed(data): self.receive(cmd,payload)
+                for cmd,payload in self.parser.feed(data):
+                    self.receive(cmd,payload)
+                    if not self.ser: break
                 if self.ser and not self.ready and now>=self.ready_at:
                     self.ready=True; self.link.set('WAITING FOR TELEMETRY'); self.send(3)
                 if self.pending and now>=self.pending[1]:
@@ -242,7 +261,9 @@ class App:
             except (OSError,ValueError) as e: self.disconnect(f'통신 오류: {e}')
         self.root.after(30,self.poll)
     def receive(self,cmd,d):
-        expected={0x80:1,0x81:2,0x90:2,0xA0:23,0xB0:23,0xB1:6,0xB2:15}
+        expected={0x80:1,0x81:2,0x90:2,0xA0:23,0xB0:23,0xB1:6,0xB2:19}
+        if cmd==0xB2 and len(d)==15:
+            self.feedback.set('구형 펌웨어: PART 9-A 업로드 필요'); self.log('Protocol v1 CONFIG: update firmware to v2','ERROR'); self.disconnect('펌웨어 버전 불일치: PART 9-A 업로드 필요'); return
         if cmd not in expected or len(d)!=expected[cmd]: self.log(f'Unexpected RX CMD={cmd:02X} LEN={len(d)}','ERROR'); return
         if cmd!=0xA0 or self.include_telemetry.get(): self.log('RX '+frame(cmd,d).hex(' ').upper()+'  '+(describe(cmd,d) if cmd not in (0xA0,0xB0) else 'STATUS DATA'),'ERROR' if cmd==0x81 else 'OK' if cmd==0x80 else 'RX')
         if cmd in (0xA0,0xB0): self.last_rx=time.monotonic(); self.render_status(decode_status(d))
@@ -257,18 +278,26 @@ class App:
             matches=(cmd in (0x80,0x81) and d[0]==pending) or (cmd==0xB0 and pending==2) or (cmd==0xB2 and pending==3)
             if matches:
                 self.pending=None; self.feedback.set(describe(cmd,d) if cmd in (0x80,0x81) else '상태 / 설정 수신 완료')
-                if cmd==0x80 and pending in (19,32,33,34,35): self.send(3)
+                if cmd==0x80 and pending in (19,32,33,34,35,36): self.send(3)
                 self.update_buttons()
     def render_status(self,s):
         self.status=s; self.set_state(s['state'],s['reason'],s['progress']); self.set_counts(s['passed'],s['failed'])
         for k,unit in [('temperature','°C'),('humidity','%'),('distance','cm'),('light',''),('pot',''),('pwm','')]:
             v=s[k]; value='—' if v is None else f'{v:.1f} {unit}' if k in ('temperature','humidity','distance') else f'{v} / 255' if k=='pwm' else str(v)
             self.sensor_labels[k].configure(text=value)
-        self.flags_label.configure(text=f"대상 {'감지' if s['present'] else '없음'}  |  DHT {'정상' if s['dht_valid'] else '대기/오류'}  |  {'MANUAL' if s['manual'] else 'AUTO'}\n외부 {'ARMED' if s['armed'] else 'OFF'} ({'활성화 가능' if s['external_enabled'] else 'USB MODE'})  |  SW {'눌림' if s['switch_pressed'] else '해제'}\n광학 Δ {s['delta']} ADC  |  USB 조도 기준 {s['light_min']}")
+        self.render_permit(s)
         self.source_label.configure(text='현재 속도 소스: '+('PC' if s['pc_speed'] else 'POT'))
+    def render_permit(self,s):
+        c=self.config or {}
+        lo=c.get('delta') if s['armed'] else c.get('light',s['light_min'])
+        hi=c.get('dmax') if s['armed'] else c.get('lmax')
+        reading=str(s['delta']) if s['permit_valid'] else '—'
+        limits=f'{lo}~{hi}' if lo is not None and hi is not None else '—'
+        self.flags_label.configure(text=f"대상 {'감지' if s['present'] else '없음'}  |  DHT {'정상' if s['dht_valid'] else '대기/오류'}  |  {'MANUAL' if s['manual'] else 'AUTO'}\n외부 {'ARMED' if s['armed'] else 'OFF'} ({'활성화 가능' if s['external_enabled'] else 'USB MODE'})  |  SW {'눌림' if s['switch_pressed'] else '해제'}\n허가증 {'실시간' if s['state']=='SCANNING' else '최근'} {'Δ ADC' if s['armed'] else 'USB ADC'}: {reading}  |  현재 범위 {limits}")
     def render_config(self,c):
         self.config=c
         for key,v in self.config_labels.items(): v.configure(text=str(c[key]))
+        if self.status: self.render_permit(self.status)
         self.source_label.configure(text='현재 속도 소스: '+('PC' if c['pc_speed'] else 'POT')); self.pwm_value.set(c['pc_pwm']); self.pwm_changed()
     def set_state(self,state,reason,progress):
         self.state=state; self.progress=max(0,min(100,progress)); color=COLORS.get(state,MUTED)
