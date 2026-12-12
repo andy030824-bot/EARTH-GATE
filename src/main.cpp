@@ -1,548 +1,254 @@
-
 #include <Arduino.h>
 #include "config.h"
 #include "sensors.h"
 #include "actuators.h"
-
-// ===== FSM 상태 정의 =====
+#include "protocol.h"
 
 static State state = State::IDLE;
+static unsigned long stateStarted=0, lastStatus=0;
+static volatile bool stopRequested=false;
+static uint8_t alarmStep=255;
+static uint16_t approvedCount=0, deniedCount=0;
+static int lightMin=DEFAULT_LIGHT_MIN, opticalMin=OPTICAL_DELTA_MIN, opticalBaseline=0;
+static int16_t tempMin=int16_t(TEMP_MIN*10), tempMax=int16_t(TEMP_MAX*10);
+static uint16_t humMin=uint16_t(HUM_MIN*10), humMax=uint16_t(HUM_MAX*10);
+static bool manualMode=false, pcSpeed=false;
+static uint8_t pcPwm=128;
 
-static unsigned long stateStarted = 0;
-static unsigned long lastStatus = 0;
+enum Reason : uint8_t { NONE=0, TARGET_LOST=1, DHT_ERROR=2, TEMPERATURE=3,
+                        HUMIDITY=4, LIGHT_BLOCKED=5, STOPPED=6 };
+static Reason reason=NONE;
 
-static volatile bool stopRequested = false;
-static uint8_t alarmStep = 255;
-
-static uint16_t approvedCount = 0;
-static uint16_t deniedCount = 0;
-
-static int lightMin = DEFAULT_LIGHT_MIN;
-static int opticalBaseline = 0;
-
-static const __FlashStringHelper* reason = nullptr;
-// ===== 비상정지 ISR =====
-void onEmergencyStop()
-{
-    stopRequested = true;
+void onEmergencyStop() { stopRequested=true; }
+static void setLED(bool g,bool y,bool r) {
+    digitalWrite(LED_GREEN,g); digitalWrite(LED_YELLOW,y); digitalWrite(LED_RED,r);
 }
-
-// ===== 상태 이름 반환 =====
-const __FlashStringHelper* stateName()
-{
-    switch (state)
-    {
-        case State::IDLE:
-            return F("IDLE");
-
-        case State::SCANNING:
-            return F("SCANNING");
-
-        case State::APPROVED:
-            return F("APPROVED");
-
-        case State::DENIED:
-            return F("DENIED");
-
-        case State::WAIT_CLEAR:
-            return F("WAIT_CLEAR");
-
-        case State::EMERGENCY_STOP:
-            return F("EMERGENCY_STOP");
-    }
-
-    return F("UNKNOWN");
+static uint8_t requestedPwm() {
+    return pcSpeed ? pcPwm : uint8_t(map(getSensors().pot,0,1023,0,255));
 }
-
-// ===== LED 제어 =====
-void setLED(bool green, bool yellow, bool red)
-{
-    digitalWrite(LED_GREEN, green);
-    digitalWrite(LED_YELLOW, yellow);
-    digitalWrite(LED_RED, red);
+static int actuatorPot() {
+    // The existing actuator module accepts a 0..1023 ADC-equivalent value.
+    // Round upward so its floor mapping to PWM produces the exact PC duty.
+    return pcSpeed ? int((uint32_t(pcPwm)*1023+254)/255) : getSensors().pot;
 }
-
-// ===== 상태 전이 =====
-void changeState(State next)
-{
-    state = next;
-    stateStarted = millis();
-
+static void stateEvent() {
+    const uint8_t d[]={uint8_t(state),uint8_t(reason)};
+    Proto::send(Proto::EVT_STATE,d,sizeof(d));
+}
+static void changeState(State next) {
+    state=next; stateStarted=millis(); alarmStep=255;
     noTone(PIN_BUZZER);
-    alarmStep = 255;
-
-    // 검사 조명이 켜지기 전 밝기 저장
-    if (next == State::SCANNING)
-    {
-        opticalBaseline = getSensors().light;
+    if(next==State::SCANNING) opticalBaseline=getSensors().light;
+    switch(state) {
+        case State::IDLE: setLED(false,false,false); break;
+        case State::SCANNING: setLED(false,true,false); tone(PIN_BUZZER,1200,150); break;
+        case State::APPROVED: setLED(true,false,false); tone(PIN_BUZZER,2200,250); break;
+        case State::DENIED: setLED(false,false,true); tone(PIN_BUZZER,400,600); break;
+        case State::WAIT_CLEAR: setLED(false,false,false); break;
+        case State::EMERGENCY_STOP: setLED(false,false,true); break;
     }
-
-    // 상태에 따른 출력 제어
-    switch (state)
-    {
-        case State::IDLE:
-            setLED(false, false, false);
-            break;
-
-        case State::SCANNING:
-            setLED(false, true, false);
-            tone(PIN_BUZZER, 1200, 150);
-            break;
-
-        case State::APPROVED:
-            setLED(true, false, false);
-            tone(PIN_BUZZER, 2200, 250);
-            break;
-
-        case State::DENIED:
-            setLED(false, false, true);
-            tone(PIN_BUZZER, 400, 600);
-            break;
-
-        case State::WAIT_CLEAR:
-            setLED(false, false, false);
-            break;
-
-        case State::EMERGENCY_STOP:
-            setLED(false, false, true);
-            break;
-    }
-
     setActuatorState(state);
-
-
-    Serial.print(F("[STATE] "));
-    Serial.println(stateName());
+    stateEvent();
 }
-
-// ===== 입국 심사 =====
-const __FlashStringHelper* evaluate()
-{
-    const SensorData& s = getSensors();
-
-    if (!s.present ||
-        s.distance < 0 ||
-        s.distance >= CLEAR_DISTANCE)
-    {
-        return F("TARGET_LOST");
-    }
-
-    if (isnan(s.temperature) ||
-        isnan(s.humidity))
-    {
-        return F("DHT_ERROR");
-    }
-
-    if (s.temperature < TEMP_MIN ||
-        s.temperature > TEMP_MAX)
-    {
-        return F("TEMPERATURE");
-    }
-
-    if (s.humidity < HUM_MIN ||
-        s.humidity > HUM_MAX)
-    {
-        return F("HUMIDITY");
-    }
-
-    // 외부 전원 장치가 활성화된 경우
-if (externalArmed())
-{
-    int delta = s.light - opticalBaseline;
-
-    if (delta < OPTICAL_DELTA_MIN)
-    {
-        return F("LIGHT_BLOCKED");
+static void stopSystem() {
+    if(state!=State::EMERGENCY_STOP) {
+        reason=STOPPED; changeState(State::EMERGENCY_STOP);
     }
 }
-// USB 테스트 모드
-else
-{
-    if (s.light < lightMin)
-    {
-        return F("LIGHT_BLOCKED");
+static void checkEmergencyStop() {
+    if(stopRequested || digitalRead(PIN_SW)==LOW) stopSystem();
+}
+static void updateEmergencyAlarm() {
+    if(state!=State::EMERGENCY_STOP) return;
+    unsigned long elapsed=millis()-stateStarted;
+    if(elapsed>=3000) {
+        if(alarmStep!=254) { noTone(PIN_BUZZER); alarmStep=254; }
+        return;
+    }
+    uint8_t step=elapsed/200;
+    if(step==alarmStep) return;
+    alarmStep=step;
+    switch(step%5) {
+        case 0: case 1: tone(PIN_BUZZER,1500,100); break;
+        case 2: tone(PIN_BUZZER,2300,180); break;
+        default: noTone(PIN_BUZZER); break;
     }
 }
-
-return nullptr;
+static bool dhtValid() {
+    const auto& s=getSensors();
+    return s.dhtReady && !isnan(s.temperature) && !isnan(s.humidity);
 }
-
-// ===== FSM 실행 =====
-void updateFSM()
-{
-    const SensorData& s = getSensors();
-
-    unsigned long elapsed =
-        millis() - stateStarted;
-
-    switch (state)
-    {
+static Reason evaluate() {
+    const auto& s=getSensors();
+    if(!s.present || s.distance<0 || s.distance>=CLEAR_DISTANCE) return TARGET_LOST;
+    if(!dhtValid()) return DHT_ERROR;
+    if(s.temperature*10<tempMin || s.temperature*10>tempMax) return TEMPERATURE;
+    if(s.humidity*10<humMin || s.humidity*10>humMax) return HUMIDITY;
+    if(externalArmed() ? s.light-opticalBaseline<opticalMin : s.light<lightMin)
+        return LIGHT_BLOCKED;
+    return NONE;
+}
+static void resultEvent() {
+    uint8_t d[6]={uint8_t(state),uint8_t(reason),0,0,0,0};
+    Proto::put16(d+2,approvedCount); Proto::put16(d+4,deniedCount);
+    Proto::send(Proto::SCAN_RESULT,d,sizeof(d));
+}
+static bool readyToScan() {
+    const auto& s=getSensors();
+    return s.present && s.distance>=2.0 && s.distance<CLEAR_DISTANCE && s.dhtReady;
+}
+static void updateFSM() {
+    unsigned long elapsed=millis()-stateStarted;
+    switch(state) {
         case State::IDLE:
-
-            if (s.present && s.dhtReady)
-            {
-                reason = F("NONE");
-                changeState(State::SCANNING);
-            }
-
+            if(!manualMode && readyToScan()) { reason=NONE; changeState(State::SCANNING); }
             break;
-
         case State::SCANNING:
-
-            if (elapsed >= SCAN_DURATION)
-            {
-                const __FlashStringHelper* result =
-                    evaluate();
-
-                if (result == nullptr)
-                {
-                    approvedCount++;
-                    reason = F("NONE");
-
+            if(elapsed>=SCAN_DURATION) {
+                reason=evaluate();
+                if(reason==NONE) {
+                    if(approvedCount!=65535U) ++approvedCount;
                     changeState(State::APPROVED);
-                }
-                else
-                {
-                    deniedCount++;
-                    reason = result;
-
+                } else {
+                    if(deniedCount!=65535U) ++deniedCount;
                     changeState(State::DENIED);
-
-                    Serial.print(F("[REASON] "));
-                    Serial.println(reason);
                 }
+                resultEvent();
             }
-
             break;
-
-        case State::APPROVED:
-        case State::DENIED:
-
-            if (elapsed >= RESULT_DURATION)
-            {
-                changeState(State::WAIT_CLEAR);
-            }
-
+        case State::APPROVED: case State::DENIED:
+            if(elapsed>=RESULT_DURATION) changeState(State::WAIT_CLEAR);
             break;
-
         case State::WAIT_CLEAR:
-
-            if (!s.present)
-            {
-                changeState(State::IDLE);
-            }
-
+            if(!getSensors().present) changeState(State::IDLE);
             break;
-
-        case State::EMERGENCY_STOP:
-
-            // RESET 명령을 기다림
-            break;
+        case State::EMERGENCY_STOP: break;
     }
 }
-
-
- // ===== 비상정지 경고음 =====
-void updateEmergencyAlarm()
-{
-    if (state != State::EMERGENCY_STOP)
-        return;
-
-    unsigned long elapsed =
-        millis() - stateStarted;
-
-    // 3초가 지나면 경고음 종료
-    if (elapsed >= 3000)
-    {
-        if (alarmStep != 254)
-        {
-            noTone(PIN_BUZZER);
-            alarmStep = 254;
+static bool configurable() { return state==State::IDLE || state==State::WAIT_CLEAR; }
+static uint8_t progress() {
+    if(state==State::APPROVED || state==State::DENIED) return 100;
+    if(state!=State::SCANNING) return 0;
+    unsigned long elapsed=millis()-stateStarted;
+    return elapsed>=SCAN_DURATION ? 100 : uint8_t(elapsed*100/SCAN_DURATION);
+}
+static void sendStatus(uint8_t cmd) {
+    const auto& s=getSensors();
+    uint8_t d[23];
+    d[0]=uint8_t(state);
+    d[1]=(s.present?1:0) | (dhtValid()?2:0) | (externalArmed()?4:0) |
+         (ENABLE_EXTERNAL_ACTUATORS?8:0) | (digitalRead(PIN_SW)==LOW?16:0) |
+         (manualMode?32:0) | (pcSpeed?64:0);
+    Proto::put16(d+2,uint16_t(s.pot)); Proto::put16(d+4,uint16_t(s.light));
+    int16_t t=dhtValid()?int16_t(roundf(s.temperature*10)) : INT16_MIN;
+    uint16_t h=dhtValid()?uint16_t(roundf(s.humidity*10)) : UINT16_MAX;
+    int16_t dist=s.distance<0 ? -1 : int16_t(roundf(s.distance*10));
+    Proto::put16(d+6,uint16_t(t)); Proto::put16(d+8,h);
+    Proto::put16(d+10,uint16_t(dist)); Proto::put16(d+12,uint16_t(lightMin));
+    Proto::put16(d+14,uint16_t(int16_t(s.light-opticalBaseline)));
+    Proto::put16(d+16,approvedCount); Proto::put16(d+18,deniedCount);
+    d[20]=requestedPwm(); d[21]=uint8_t(reason); d[22]=progress();
+    Proto::send(cmd,d,sizeof(d));
+}
+static void sendConfig() {
+    uint8_t d[15];
+    Proto::put16(d,uint16_t(tempMin)); Proto::put16(d+2,uint16_t(tempMax));
+    Proto::put16(d+4,humMin); Proto::put16(d+6,humMax);
+    Proto::put16(d+8,uint16_t(lightMin)); Proto::put16(d+10,uint16_t(opticalMin));
+    d[12]=manualMode; d[13]=pcSpeed; d[14]=pcPwm;
+    Proto::send(Proto::CONFIG,d,sizeof(d));
+}
+static bool setThreshold(uint8_t id, int16_t v) {
+    switch(id) {
+        case 0: if(v < -400 || v>tempMax) return false; tempMin=v; break;
+        case 1: if(v > 800 || v<tempMin) return false; tempMax=v; break;
+        case 2: if(v < 0 || v>int16_t(humMax)) return false; humMin=v; break;
+        case 3: if(v > 1000 || v<int16_t(humMin)) return false; humMax=v; break;
+        case 4: if(v < 0 || v>1023) return false; lightMin=v; break;
+        case 5: if(v < 1 || v>1023) return false; opticalMin=v; break;
+        default: return false;
+    }
+    return true;
+}
+static void onCommand(uint8_t cmd,const uint8_t* d,uint8_t len) {
+    using namespace Proto;
+    uint8_t expected=0;
+    switch(cmd) {
+        case PING: case GET_STATUS: case GET_CONFIG: case START_SCAN:
+        case EMERGENCY_STOP: case RESET: case ARM: case DISARM: case CALIBRATE_LIGHT: break;
+        case SET_MODE: case SET_MOTOR_SPEED: case SET_SPEED_SRC: expected=1; break;
+        case SET_THRESHOLD: expected=3; break;
+        default: nack(cmd,BAD_CMD); return;
+    }
+    if(len!=expected) { nack(cmd,BAD_LEN); return; }
+    switch(cmd) {
+        case PING: ack(cmd); break;
+        case GET_STATUS: sendStatus(STATUS); break;
+        case GET_CONFIG: sendConfig(); break;
+        case START_SCAN:
+            if(state!=State::IDLE || stopRequested || digitalRead(PIN_SW)==LOW) { nack(cmd,INVALID_STATE); break; }
+            if(!getSensors().present || getSensors().distance<2 || getSensors().distance>=CLEAR_DISTANCE) { nack(cmd,NO_TARGET); break; }
+            if(!getSensors().dhtReady) { nack(cmd,SENSOR_NOT_READY); break; }
+            reason=NONE; ack(cmd); changeState(State::SCANNING); break;
+        case EMERGENCY_STOP:
+            // Stop the outputs before emitting any reply.
+            stopRequested=true; stopSystem(); ack(cmd); break;
+        case RESET: {
+            noInterrupts();
+            bool released=digitalRead(PIN_SW)==HIGH;
+            if(released) stopRequested=false;
+            interrupts();
+            if(!released) { nack(cmd,SWITCH_PRESSED); break; }
+            reason=NONE; ack(cmd); changeState(State::WAIT_CLEAR); break;
         }
-
-        return;
-    }
-
-    // 200ms 단위로 경고음 단계 구분
-    uint8_t step = elapsed / 200;
-
-    // 동일한 단계에서는 다시 실행하지 않음
-    if (step == alarmStep)
-        return;
-
-    alarmStep = step;
-
-    switch (step % 5)
-    {
-        case 0:
-            tone(PIN_BUZZER, 1500, 100);
-            break;
-
-        case 1:
-            tone(PIN_BUZZER, 1500, 100);
-            break;
-
-        case 2:
-            tone(PIN_BUZZER, 2300, 180);
-            break;
-
-        case 3:
-        case 4:
-            noTone(PIN_BUZZER);
-            break;
+        case SET_MODE:
+            if(d[0]>1) { nack(cmd,BAD_VALUE); break; }
+            if(!configurable()) { nack(cmd,INVALID_STATE); break; }
+            manualMode=d[0]; ack(cmd); break;
+        case ARM:
+            if(!ENABLE_EXTERNAL_ACTUATORS) { nack(cmd,EXTERNAL_DISABLED); break; }
+            if(state!=State::IDLE || getSensors().present || stopRequested || digitalRead(PIN_SW)==LOW) { nack(cmd,INVALID_STATE); break; }
+            if(!armActuators()) { nack(cmd,EXTERNAL_DISABLED); break; }
+            setActuatorState(state); ack(cmd); break;
+        case DISARM:
+            if(externalArmed()) { stopRequested=true; stopSystem(); disarmActuators(); }
+            ack(cmd); break;
+        case SET_THRESHOLD:
+            if(!configurable()) { nack(cmd,INVALID_STATE); break; }
+            if(!setThreshold(d[0],int16_t(get16(d+1)))) { nack(cmd,BAD_VALUE); break; }
+            ack(cmd); break;
+        case SET_MOTOR_SPEED: pcPwm=d[0]; ack(cmd); break;
+        case SET_SPEED_SRC:
+            if(d[0]>1) { nack(cmd,BAD_VALUE); break; }
+            pcSpeed=d[0]; ack(cmd); break;
+        case CALIBRATE_LIGHT:
+            if(!configurable() || externalArmed()) { nack(cmd,INVALID_STATE); break; }
+            if(getSensors().light<50) { nack(cmd,TOO_DARK); break; }
+            lightMin=getSensors().light*7L/10; ack(cmd); break;
     }
 }
-
-// ===== 비상정지 확인 =====
-void checkEmergencyStop()
-{
-    if (state != State::EMERGENCY_STOP &&
-        (stopRequested ||
-         digitalRead(PIN_SW) == LOW))
-    {
-        changeState(State::EMERGENCY_STOP);
-    }
-}
-
-// ===== RESET 처리 =====
-void resetSystem()
-{
-    bool canReset = false;
-
-    noInterrupts();
-
-    if (digitalRead(PIN_SW) == HIGH)
-    {
-        stopRequested = false;
-        canReset = true;
-    }
-
-    interrupts();
-
-    if (canReset)
-    {
-        reason = F("NONE");
-
-        changeState(State::WAIT_CLEAR);
-
-        Serial.println(F("[EVENT] RESET"));
-    }
-    else
-    {
-        Serial.println(F("[ERROR] SWITCH PRESSED"));
-    }
-}
-
-// ===== 임시 UART 명령 =====
-void handleSerial()
-{
-    // 한 번에 최대 16바이트만 처리
-    for (uint8_t i = 0;
-         i < 16 && Serial.available();
-         i++)
-    {
-        char cmd = Serial.read();
-
-        if (cmd == 'r')
-        {
-            resetSystem();
-        }
-        else if (cmd == 'e')
-        {
-            stopRequested = true;
-            checkEmergencyStop();
-        }
-        
-else if (cmd == 'a')
-{
-    if (!ENABLE_EXTERNAL_ACTUATORS)
-    {
-        Serial.println(
-            F("[ERROR] EXTERNAL_DISABLED")
-        );
-    }
-    else if (state == State::IDLE &&
-             !getSensors().present &&
-             digitalRead(PIN_SW) == HIGH)
-    {
-        if (armActuators())
-        {
-            setActuatorState(state);
-
-            Serial.println(
-                F("[EVENT] EXTERNAL_ARMED")
-            );
-        }
-    }
-    else
-    {
-        Serial.println(
-            F("[ERROR] INVALID STATE")
-        );
-    }
-}
-else if (cmd == 'x')
-{
-    if (externalArmed())
-    {
-        stopRequested = true;
-        checkEmergencyStop();
-
-        disarmActuators();
-    }
-
-    Serial.println(
-        F("[EVENT] EXTERNAL_DISARMED")
-    );
-}
-
-        else if (cmd == 'c')
-        {
-            if (state == State::IDLE ||
-                state == State::WAIT_CLEAR)
-            {
-                int light = getSensors().light;
-
-                if (light >= 50)
-                {
-                    lightMin = light * 7L / 10;
-
-                    Serial.print(F("[CALIBRATION] LIGHT_MIN="));
-                    Serial.println(lightMin);
-                }
-                else
-                {
-                    Serial.println(F("[ERROR] TOO DARK"));
-                }
-            }
-            else
-            {
-                Serial.println(F("[ERROR] INVALID STATE"));
-            }
-        }
-    }
-}
-
-// ===== 상태 출력 =====
-void printStatus()
-{
-    const SensorData& s = getSensors();
-
-    Serial.print(F("STATE="));
-    Serial.print(stateName());
-
-    Serial.print(F(" | POT="));
-    Serial.print(s.pot);
-
-    Serial.print(F(" | PWM_REQ="));
-    Serial.print(map(s.pot, 0, 1023, 0, 255));
-
-    Serial.print(F(" | LDR="));
-    Serial.print(s.light);
-
-    Serial.print(F(" | LIGHT_MIN="));
-    Serial.print(lightMin);
-
-    Serial.print(F(" | TEMP="));
-    Serial.print(s.temperature, 1);
-
-    Serial.print(F(" | HUM="));
-    Serial.print(s.humidity, 1);
-
-    Serial.print(F(" | DIST="));
-    Serial.print(s.distance, 1);
-
-    Serial.print(F(" | PASS="));
-    Serial.print(approvedCount);
-
-    Serial.print(F(" | FAIL="));
-    Serial.print(deniedCount);
-    Serial.print(F(" | EXT="));
-    Serial.print(
-    externalArmed() ? F("ON") : F("OFF")
-    );
-
-    Serial.print(F(" | LIGHT_DELTA="));
-    Serial.print(s.light - opticalBaseline);
-    Serial.print(F(" | REASON="));
-    Serial.println(reason);
-}
-
-// ===== 초기화 =====
-void setup()
-{
+void setup() {
     Serial.begin(BAUD_RATE);
-
-    reason = F("NONE");
-
     initActuators();
-
-    pinMode(PIN_SW, INPUT_PULLUP);
-
-    pinMode(LED_GREEN, OUTPUT);
-    pinMode(LED_YELLOW, OUTPUT);
-    pinMode(LED_RED, OUTPUT);
-
-    pinMode(PIN_BUZZER, OUTPUT);
-
-    setLED(false, false, false);
-    digitalWrite(PIN_BUZZER, LOW);
-
+    pinMode(PIN_SW,INPUT_PULLUP);
+    pinMode(LED_GREEN,OUTPUT); pinMode(LED_YELLOW,OUTPUT); pinMode(LED_RED,OUTPUT);
+    pinMode(PIN_BUZZER,OUTPUT); setLED(false,false,false); digitalWrite(PIN_BUZZER,LOW);
     initSensors();
-
-    attachInterrupt(
-        digitalPinToInterrupt(PIN_SW),
-        onEmergencyStop,
-        FALLING
-    );
-
-    Serial.println(F("======================"));
-    Serial.println(F("EARTH GATE - USB TEST"));
-    Serial.println(F("r : Reset"));
-    Serial.println(F("e : Emergency Stop"));
-    Serial.println(F("c : Calibrate Light"));
-    Serial.println(F("a : Arm external devices"));
-    Serial.println(F("x : Disarm external devices"));
-    Serial.println(F("======================"));
-    
-
-    changeState(State::IDLE);
+    attachInterrupt(digitalPinToInterrupt(PIN_SW),onEmergencyStop,FALLING);
+    changeState(State::IDLE); checkEmergencyStop();
 }
-
-// ===== 메인 루프 =====
-
-
-void loop()
-{
+void loop() {
     checkEmergencyStop();
-
-    handleSerial();
-
+    Proto::poll(onCommand);
     checkEmergencyStop();
-
     updateSensors();
-
     checkEmergencyStop();
-
     updateFSM();
-
-    // 비상정지 경고음
     updateEmergencyAlarm();
-
-    // 외부 장치 연속 제어
-    updateActuators(
-        state,
-        millis() - stateStarted,
-        getSensors().pot
-    );
-
-    unsigned long now = millis();
-
-    if (now - lastStatus >= STATUS_INTERVAL)
-    {
-        lastStatus = now;
-        printStatus();
+    checkEmergencyStop();
+    updateActuators(state,millis()-stateStarted,actuatorPot());
+    unsigned long now=millis();
+    if(now-lastStatus>=STATUS_INTERVAL && Serial.availableForWrite()>=28) {
+        lastStatus=now; sendStatus(Proto::SENSOR_DATA);
     }
 }
-
-
