@@ -127,7 +127,7 @@ HELP='''Commands:
   source pot | source pc
   pwm 0..255
   threshold tmin|tmax|hmin|hmax|light|delta VALUE
-  live       toggle automatic sensor printouts
+  live       print sensor data for 5 seconds, then return to prompt
   badlen     valid CRC, incorrect PING length (expect NACK BAD_LEN)
   badvalue   mode=2 (expect NACK BAD_VALUE)
   unknown    unsupported command (expect NACK BAD_CMD)
@@ -141,13 +141,15 @@ def run(port):
     parser=Parser()
     stop=threading.Event()
     live=False
+    output_lock=threading.Lock()
     ser=serial.Serial(port,38400,timeout=.05,write_timeout=1)
     def reader():
         while not stop.is_set():
             try:
                 for cmd,data in parser.feed(ser.read(128)):
-                    if cmd!=0xA0 or live:
-                        print('\n'+describe(cmd,data),flush=True)
+                    with output_lock:
+                        if cmd!=0xA0 or live:
+                            print('\n'+describe(cmd,data),flush=True)
             except (serial.SerialException,OSError) as e:
                 if not stop.is_set(): print('\nSerial disconnected:',e,flush=True)
                 stop.set()
@@ -164,7 +166,19 @@ def run(port):
                 cmd=words[0]
                 if cmd=='quit': break
                 if cmd=='help': print(HELP); continue
-                if cmd=='live': live=not live; print('Live:',live); continue
+                if cmd=='live':
+                    print('Live: ON (5 seconds; Ctrl+C stops live only)')
+                    with output_lock:
+                        live=True
+                    try:
+                        stop.wait(5.0)
+                    except KeyboardInterrupt:
+                        pass
+                    finally:
+                        with output_lock:
+                            live=False
+                            print('\nLive: OFF',flush=True)
+                    continue
                 if cmd in COMMANDS and len(words)==1:
                     packet=frame(COMMANDS[cmd])
                 elif cmd=='mode' and len(words)==2 and words[1] in ('auto','manual'):
