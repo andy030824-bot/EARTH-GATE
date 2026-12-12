@@ -2,17 +2,9 @@
 #include <Arduino.h>
 #include "config.h"
 #include "sensors.h"
+#include "actuators.h"
 
 // ===== FSM 상태 정의 =====
-enum class State : uint8_t
-{
-    IDLE,
-    SCANNING,
-    APPROVED,
-    DENIED,
-    WAIT_CLEAR,
-    EMERGENCY_STOP
-};
 
 static State state = State::IDLE;
 
@@ -26,6 +18,7 @@ static uint16_t approvedCount = 0;
 static uint16_t deniedCount = 0;
 
 static int lightMin = DEFAULT_LIGHT_MIN;
+static int opticalBaseline = 0;
 
 static const __FlashStringHelper* reason = nullptr;
 // ===== 비상정지 ISR =====
@@ -78,6 +71,12 @@ void changeState(State next)
     noTone(PIN_BUZZER);
     alarmStep = 255;
 
+    // 검사 조명이 켜지기 전 밝기 저장
+    if (next == State::SCANNING)
+    {
+        opticalBaseline = getSensors().light;
+    }
+
     // 상태에 따른 출력 제어
     switch (state)
     {
@@ -108,6 +107,9 @@ void changeState(State next)
             setLED(false, false, true);
             break;
     }
+
+    setActuatorState(state);
+
 
     Serial.print(F("[STATE] "));
     Serial.println(stateName());
@@ -143,12 +145,26 @@ const __FlashStringHelper* evaluate()
         return F("HUMIDITY");
     }
 
+    // 외부 전원 장치가 활성화된 경우
+if (externalArmed())
+{
+    int delta = s.light - opticalBaseline;
+
+    if (delta < OPTICAL_DELTA_MIN)
+    {
+        return F("LIGHT_BLOCKED");
+    }
+}
+// USB 테스트 모드
+else
+{
     if (s.light < lightMin)
     {
         return F("LIGHT_BLOCKED");
     }
+}
 
-    return nullptr;
+return nullptr;
 }
 
 // ===== FSM 실행 =====
@@ -336,6 +352,50 @@ void handleSerial()
             stopRequested = true;
             checkEmergencyStop();
         }
+        
+else if (cmd == 'a')
+{
+    if (!ENABLE_EXTERNAL_ACTUATORS)
+    {
+        Serial.println(
+            F("[ERROR] EXTERNAL_DISABLED")
+        );
+    }
+    else if (state == State::IDLE &&
+             !getSensors().present &&
+             digitalRead(PIN_SW) == HIGH)
+    {
+        if (armActuators())
+        {
+            setActuatorState(state);
+
+            Serial.println(
+                F("[EVENT] EXTERNAL_ARMED")
+            );
+        }
+    }
+    else
+    {
+        Serial.println(
+            F("[ERROR] INVALID STATE")
+        );
+    }
+}
+else if (cmd == 'x')
+{
+    if (externalArmed())
+    {
+        stopRequested = true;
+        checkEmergencyStop();
+
+        disarmActuators();
+    }
+
+    Serial.println(
+        F("[EVENT] EXTERNAL_DISARMED")
+    );
+}
+
         else if (cmd == 'c')
         {
             if (state == State::IDLE ||
@@ -397,7 +457,13 @@ void printStatus()
 
     Serial.print(F(" | FAIL="));
     Serial.print(deniedCount);
+    Serial.print(F(" | EXT="));
+    Serial.print(
+    externalArmed() ? F("ON") : F("OFF")
+    );
 
+    Serial.print(F(" | LIGHT_DELTA="));
+    Serial.print(s.light - opticalBaseline);
     Serial.print(F(" | REASON="));
     Serial.println(reason);
 }
@@ -409,6 +475,7 @@ void setup()
 
     reason = F("NONE");
 
+    initActuators();
 
     pinMode(PIN_SW, INPUT_PULLUP);
 
@@ -434,12 +501,16 @@ void setup()
     Serial.println(F("r : Reset"));
     Serial.println(F("e : Emergency Stop"));
     Serial.println(F("c : Calibrate Light"));
+    Serial.println(F("a : Arm external devices"));
+    Serial.println(F("x : Disarm external devices"));
     Serial.println(F("======================"));
+    
 
     changeState(State::IDLE);
 }
 
 // ===== 메인 루프 =====
+
 
 void loop()
 {
@@ -455,8 +526,15 @@ void loop()
 
     updateFSM();
 
-    // 비상정지 경고음 처리
+    // 비상정지 경고음
     updateEmergencyAlarm();
+
+    // 외부 장치 연속 제어
+    updateActuators(
+        state,
+        millis() - stateStarted,
+        getSensors().pot
+    );
 
     unsigned long now = millis();
 
@@ -466,4 +544,5 @@ void loop()
         printStatus();
     }
 }
+
 
