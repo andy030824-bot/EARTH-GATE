@@ -1,187 +1,469 @@
 
 #include <Arduino.h>
-#include <DHT.h>
+#include "config.h"
+#include "sensors.h"
 
-// ===== 핀 배치 =====
-#define PIN_SW       2
-#define PIN_ECHO     3
-#define PIN_TRIG     4
-#define PIN_BUZZER  11
+// ===== FSM 상태 정의 =====
+enum class State : uint8_t
+{
+    IDLE,
+    SCANNING,
+    APPROVED,
+    DENIED,
+    WAIT_CLEAR,
+    EMERGENCY_STOP
+};
 
-#define PIN_POT     A0
-#define PIN_LDR     A1
-#define PIN_DHT     A2
-#define LED_GREEN   A3
-#define LED_YELLOW  A4
-#define LED_RED     A5
+static State state = State::IDLE;
 
-DHT dht(PIN_DHT, DHT22);
+static unsigned long stateStarted = 0;
+static unsigned long lastStatus = 0;
 
-// ===== 상태 변수 =====
-volatile bool stopRequested = false;
-bool stopped = false;
+static volatile bool stopRequested = false;
+static uint8_t alarmStep = 255;
 
-unsigned long lastDHT = 0;
-unsigned long lastPrint = 0;
+static uint16_t approvedCount = 0;
+static uint16_t deniedCount = 0;
 
-float temperature = NAN;
-float humidity = NAN;
+static int lightMin = DEFAULT_LIGHT_MIN;
 
-// ===== 외부 인터럽트 =====
-void onStop()
+static const __FlashStringHelper* reason = nullptr;
+// ===== 비상정지 ISR =====
+void onEmergencyStop()
 {
     stopRequested = true;
 }
 
-// ===== 초음파센서 =====
-float readDistance()
+// ===== 상태 이름 반환 =====
+const __FlashStringHelper* stateName()
 {
-    digitalWrite(PIN_TRIG, LOW);
-    delayMicroseconds(2);
+    switch (state)
+    {
+        case State::IDLE:
+            return F("IDLE");
 
-    digitalWrite(PIN_TRIG, HIGH);
-    delayMicroseconds(10);
-    digitalWrite(PIN_TRIG, LOW);
+        case State::SCANNING:
+            return F("SCANNING");
 
-    unsigned long duration =
-        pulseIn(PIN_ECHO, HIGH, 25000UL);
+        case State::APPROVED:
+            return F("APPROVED");
 
-    if (duration == 0)
-        return -1.0;
+        case State::DENIED:
+            return F("DENIED");
 
-    return duration * 0.0343 / 2.0;
+        case State::WAIT_CLEAR:
+            return F("WAIT_CLEAR");
+
+        case State::EMERGENCY_STOP:
+            return F("EMERGENCY_STOP");
+    }
+
+    return F("UNKNOWN");
 }
 
 // ===== LED 제어 =====
-void updateLED()
+void setLED(bool green, bool yellow, bool red)
 {
-    if (stopped)
+    digitalWrite(LED_GREEN, green);
+    digitalWrite(LED_YELLOW, yellow);
+    digitalWrite(LED_RED, red);
+}
+
+// ===== 상태 전이 =====
+void changeState(State next)
+{
+    state = next;
+    stateStarted = millis();
+
+    noTone(PIN_BUZZER);
+    alarmStep = 255;
+
+    // 상태에 따른 출력 제어
+    switch (state)
     {
-        digitalWrite(LED_GREEN, LOW);
-        digitalWrite(LED_YELLOW, LOW);
-        digitalWrite(LED_RED, HIGH);
+        case State::IDLE:
+            setLED(false, false, false);
+            break;
+
+        case State::SCANNING:
+            setLED(false, true, false);
+            tone(PIN_BUZZER, 1200, 150);
+            break;
+
+        case State::APPROVED:
+            setLED(true, false, false);
+            tone(PIN_BUZZER, 2200, 250);
+            break;
+
+        case State::DENIED:
+            setLED(false, false, true);
+            tone(PIN_BUZZER, 400, 600);
+            break;
+
+        case State::WAIT_CLEAR:
+            setLED(false, false, false);
+            break;
+
+        case State::EMERGENCY_STOP:
+            setLED(false, false, true);
+            break;
+    }
+
+    Serial.print(F("[STATE] "));
+    Serial.println(stateName());
+}
+
+// ===== 입국 심사 =====
+const __FlashStringHelper* evaluate()
+{
+    const SensorData& s = getSensors();
+
+    if (!s.present ||
+        s.distance < 0 ||
+        s.distance >= CLEAR_DISTANCE)
+    {
+        return F("TARGET_LOST");
+    }
+
+    if (isnan(s.temperature) ||
+        isnan(s.humidity))
+    {
+        return F("DHT_ERROR");
+    }
+
+    if (s.temperature < TEMP_MIN ||
+        s.temperature > TEMP_MAX)
+    {
+        return F("TEMPERATURE");
+    }
+
+    if (s.humidity < HUM_MIN ||
+        s.humidity > HUM_MAX)
+    {
+        return F("HUMIDITY");
+    }
+
+    if (s.light < lightMin)
+    {
+        return F("LIGHT_BLOCKED");
+    }
+
+    return nullptr;
+}
+
+// ===== FSM 실행 =====
+void updateFSM()
+{
+    const SensorData& s = getSensors();
+
+    unsigned long elapsed =
+        millis() - stateStarted;
+
+    switch (state)
+    {
+        case State::IDLE:
+
+            if (s.present && s.dhtReady)
+            {
+                reason = F("NONE");
+                changeState(State::SCANNING);
+            }
+
+            break;
+
+        case State::SCANNING:
+
+            if (elapsed >= SCAN_DURATION)
+            {
+                const __FlashStringHelper* result =
+                    evaluate();
+
+                if (result == nullptr)
+                {
+                    approvedCount++;
+                    reason = F("NONE");
+
+                    changeState(State::APPROVED);
+                }
+                else
+                {
+                    deniedCount++;
+                    reason = result;
+
+                    changeState(State::DENIED);
+
+                    Serial.print(F("[REASON] "));
+                    Serial.println(reason);
+                }
+            }
+
+            break;
+
+        case State::APPROVED:
+        case State::DENIED:
+
+            if (elapsed >= RESULT_DURATION)
+            {
+                changeState(State::WAIT_CLEAR);
+            }
+
+            break;
+
+        case State::WAIT_CLEAR:
+
+            if (!s.present)
+            {
+                changeState(State::IDLE);
+            }
+
+            break;
+
+        case State::EMERGENCY_STOP:
+
+            // RESET 명령을 기다림
+            break;
+    }
+}
+
+
+ // ===== 비상정지 경고음 =====
+void updateEmergencyAlarm()
+{
+    if (state != State::EMERGENCY_STOP)
+        return;
+
+    unsigned long elapsed =
+        millis() - stateStarted;
+
+    // 3초가 지나면 경고음 종료
+    if (elapsed >= 3000)
+    {
+        if (alarmStep != 254)
+        {
+            noTone(PIN_BUZZER);
+            alarmStep = 254;
+        }
+
         return;
     }
 
-    int step = (millis() / 1000) % 3;
+    // 200ms 단위로 경고음 단계 구분
+    uint8_t step = elapsed / 200;
 
-    digitalWrite(LED_GREEN, step == 0);
-    digitalWrite(LED_YELLOW, step == 1);
-    digitalWrite(LED_RED, step == 2);
-}
+    // 동일한 단계에서는 다시 실행하지 않음
+    if (step == alarmStep)
+        return;
 
-// ===== 초기화 =====
-void setup()
-{
-    Serial.begin(38400);
+    alarmStep = step;
 
-    pinMode(PIN_SW, INPUT_PULLUP);
-    pinMode(PIN_TRIG, OUTPUT);
-    pinMode(PIN_ECHO, INPUT);
-    pinMode(PIN_BUZZER, OUTPUT);
-
-    pinMode(LED_GREEN, OUTPUT);
-    pinMode(LED_YELLOW, OUTPUT);
-    pinMode(LED_RED, OUTPUT);
-
-    digitalWrite(PIN_TRIG, LOW);
-
-    attachInterrupt(
-        digitalPinToInterrupt(PIN_SW),
-        onStop,
-        FALLING
-    );
-
-    dht.begin();
-
-    Serial.println("EARTH GATE Hardware Test");
-    Serial.println("Press switch: STOP");
-    Serial.println("Send r: RESET");
-    Serial.println("Send b: BUZZER TEST");
-}
-
-// ===== 메인 루프 =====
-void loop()
-{
-    unsigned long now = millis();
-
-    // 비상정지 처리
-    if (!stopped &&
-        (stopRequested || digitalRead(PIN_SW) == LOW))
+    switch (step % 5)
     {
-        stopped = true;
-        noTone(PIN_BUZZER);
+        case 0:
+            tone(PIN_BUZZER, 1500, 100);
+            break;
 
-        Serial.println("[EVENT] EMERGENCY STOP");
+        case 1:
+            tone(PIN_BUZZER, 1500, 100);
+            break;
+
+        case 2:
+            tone(PIN_BUZZER, 2300, 180);
+            break;
+
+        case 3:
+        case 4:
+            noTone(PIN_BUZZER);
+            break;
+    }
+}
+
+// ===== 비상정지 확인 =====
+void checkEmergencyStop()
+{
+    if (state != State::EMERGENCY_STOP &&
+        (stopRequested ||
+         digitalRead(PIN_SW) == LOW))
+    {
+        changeState(State::EMERGENCY_STOP);
+    }
+}
+
+// ===== RESET 처리 =====
+void resetSystem()
+{
+    bool canReset = false;
+
+    noInterrupts();
+
+    if (digitalRead(PIN_SW) == HIGH)
+    {
+        stopRequested = false;
+        canReset = true;
     }
 
-    // UART 명령 처리
-    while (Serial.available())
+    interrupts();
+
+    if (canReset)
+    {
+        reason = F("NONE");
+
+        changeState(State::WAIT_CLEAR);
+
+        Serial.println(F("[EVENT] RESET"));
+    }
+    else
+    {
+        Serial.println(F("[ERROR] SWITCH PRESSED"));
+    }
+}
+
+// ===== 임시 UART 명령 =====
+void handleSerial()
+{
+    // 한 번에 최대 16바이트만 처리
+    for (uint8_t i = 0;
+         i < 16 && Serial.available();
+         i++)
     {
         char cmd = Serial.read();
 
         if (cmd == 'r')
         {
-            noInterrupts();
-
-            if (digitalRead(PIN_SW) == HIGH)
-            {
-                stopRequested = false;
-                stopped = false;
-            }
-
-            interrupts();
-
-            if (!stopped)
-                Serial.println("[EVENT] RESET");
+            resetSystem();
         }
-
-        if (cmd == 'b' && !stopped)
+        else if (cmd == 'e')
         {
-            tone(PIN_BUZZER, 1500, 300);
-            Serial.println("[EVENT] BUZZER TEST");
+            stopRequested = true;
+            checkEmergencyStop();
         }
-    }
+        else if (cmd == 'c')
+        {
+            if (state == State::IDLE ||
+                state == State::WAIT_CLEAR)
+            {
+                int light = getSensors().light;
 
-    // 온습도 측정: 2.5초 간격
-    if (now - lastDHT >= 2500)
-    {
-        lastDHT = now;
+                if (light >= 50)
+                {
+                    lightMin = light * 7L / 10;
 
-        temperature = dht.readTemperature();
-        humidity = dht.readHumidity();
-    }
-
-    updateLED();
-
-    // 센서값 전송: 0.5초 간격
-    if (now - lastPrint >= 500)
-    {
-        lastPrint = now;
-
-        int pot = analogRead(PIN_POT);
-        int light = analogRead(PIN_LDR);
-        float distance = readDistance();
-
-        Serial.print("POT=");
-        Serial.print(pot);
-
-        Serial.print(" | LDR=");
-        Serial.print(light);
-
-        Serial.print(" | TEMP=");
-        Serial.print(temperature, 1);
-
-        Serial.print(" C | HUM=");
-        Serial.print(humidity, 1);
-
-        Serial.print(" % | DIST=");
-        Serial.print(distance, 1);
-
-        Serial.print(" cm | SW=");
-        Serial.print(digitalRead(PIN_SW));
-
-        Serial.print(" | STATE=");
-        Serial.println(stopped ? "STOP" : "NORMAL");
+                    Serial.print(F("[CALIBRATION] LIGHT_MIN="));
+                    Serial.println(lightMin);
+                }
+                else
+                {
+                    Serial.println(F("[ERROR] TOO DARK"));
+                }
+            }
+            else
+            {
+                Serial.println(F("[ERROR] INVALID STATE"));
+            }
+        }
     }
 }
+
+// ===== 상태 출력 =====
+void printStatus()
+{
+    const SensorData& s = getSensors();
+
+    Serial.print(F("STATE="));
+    Serial.print(stateName());
+
+    Serial.print(F(" | POT="));
+    Serial.print(s.pot);
+
+    Serial.print(F(" | PWM_REQ="));
+    Serial.print(map(s.pot, 0, 1023, 0, 255));
+
+    Serial.print(F(" | LDR="));
+    Serial.print(s.light);
+
+    Serial.print(F(" | LIGHT_MIN="));
+    Serial.print(lightMin);
+
+    Serial.print(F(" | TEMP="));
+    Serial.print(s.temperature, 1);
+
+    Serial.print(F(" | HUM="));
+    Serial.print(s.humidity, 1);
+
+    Serial.print(F(" | DIST="));
+    Serial.print(s.distance, 1);
+
+    Serial.print(F(" | PASS="));
+    Serial.print(approvedCount);
+
+    Serial.print(F(" | FAIL="));
+    Serial.print(deniedCount);
+
+    Serial.print(F(" | REASON="));
+    Serial.println(reason);
+}
+
+// ===== 초기화 =====
+void setup()
+{
+    Serial.begin(BAUD_RATE);
+
+    reason = F("NONE");
+
+
+    pinMode(PIN_SW, INPUT_PULLUP);
+
+    pinMode(LED_GREEN, OUTPUT);
+    pinMode(LED_YELLOW, OUTPUT);
+    pinMode(LED_RED, OUTPUT);
+
+    pinMode(PIN_BUZZER, OUTPUT);
+
+    setLED(false, false, false);
+    digitalWrite(PIN_BUZZER, LOW);
+
+    initSensors();
+
+    attachInterrupt(
+        digitalPinToInterrupt(PIN_SW),
+        onEmergencyStop,
+        FALLING
+    );
+
+    Serial.println(F("======================"));
+    Serial.println(F("EARTH GATE - USB TEST"));
+    Serial.println(F("r : Reset"));
+    Serial.println(F("e : Emergency Stop"));
+    Serial.println(F("c : Calibrate Light"));
+    Serial.println(F("======================"));
+
+    changeState(State::IDLE);
+}
+
+// ===== 메인 루프 =====
+
+void loop()
+{
+    checkEmergencyStop();
+
+    handleSerial();
+
+    checkEmergencyStop();
+
+    updateSensors();
+
+    checkEmergencyStop();
+
+    updateFSM();
+
+    // 비상정지 경고음 처리
+    updateEmergencyAlarm();
+
+    unsigned long now = millis();
+
+    if (now - lastStatus >= STATUS_INTERVAL)
+    {
+        lastStatus = now;
+        printStatus();
+    }
+}
+
