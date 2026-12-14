@@ -11,7 +11,7 @@ static uint8_t alarmStep=255;
 static uint16_t approvedCount=0, deniedCount=0;
 // Provisional limits; calibrate with the finished optical slot.
 static int lightMin=DEFAULT_LIGHT_MIN, lightMax=850;
-static int opticalMin=100, opticalMax=200, opticalBaseline=0;
+static int opticalMin=15, opticalMax=200, opticalBaseline=0;
 static int permitSample=0;
 static bool permitSampleValid=false;
 static int16_t tempMin=int16_t(TEMP_MIN*10), tempMax=int16_t(TEMP_MAX*10);

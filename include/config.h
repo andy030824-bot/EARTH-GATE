@@ -52,14 +52,14 @@ constexpr float TEMP_MAX = 40.0;
 constexpr float HUM_MIN = 15.0;
 constexpr float HUM_MAX = 90.0;
 
-constexpr int DEFAULT_LIGHT_MIN = 350;
+constexpr int DEFAULT_LIGHT_MIN = 15;
 
 // ===== 외부 전원 장치 설정 =====
-constexpr bool ENABLE_EXTERNAL_ACTUATORS = false;
+constexpr bool ENABLE_EXTERNAL_ACTUATORS = true;
 
 // ===== 서보 차단기 각도 =====
 constexpr uint8_t GATE_CLOSED = 10;
-constexpr uint8_t GATE_OPEN = 85;
+constexpr uint8_t GATE_OPEN = 100;
 
 // ===== NeoPixel 밝기 =====
 constexpr uint8_t PIXEL_BRIGHTNESS = 32;

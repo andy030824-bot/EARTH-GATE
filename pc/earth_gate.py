@@ -34,7 +34,7 @@ class App:
         self.records=[]; self.buttons=[]; self.arm_button=None; self.angle=0; self.closing=False
         self.port=tk.StringVar(); self.link=tk.StringVar(value='DISCONNECTED'); self.feedback=tk.StringVar(value='COM 포트를 선택해 연결하세요.')
         self.include_telemetry=tk.BooleanVar(value=False); self.threshold_choice=tk.StringVar(value=THRESHOLDS[0][1]); self.threshold_value=tk.StringVar()
-        self.range_mode=tk.StringVar(value='외부 광학 인증'); self.range_lo=tk.StringVar(value='100'); self.range_hi=tk.StringVar(value='200')
+        self.range_mode=tk.StringVar(value='외부 광학 인증'); self.range_lo=tk.StringVar(value='15'); self.range_hi=tk.StringVar(value='200')
         self.pwm_value=tk.IntVar(value=128); self.pwm_label=tk.StringVar(value='128 / 255 · 50.2%')
         self.style(); self.build(); self.refresh_ports(); self.update_buttons()
         root.protocol('WM_DELETE_WINDOW', self.close); root.after(30,self.poll); root.after(75,self.animate)
